@@ -277,57 +277,96 @@ def main() -> int:
         TRAVEL["state"], TRAVEL["record_id"] = "idle", None
         os.environ.pop("WB_ACCOUNTS", None)
 
-        print("⑧ 定时档位：cron 与档位表必须对得上（防「改了 cron 忘了改档位」）")
+        print("⑧ 定时档位：档位表与 workflow 必须对得上（防「登记了一条早删掉的 cron」）")
         root = os.path.dirname(os.path.dirname(os.path.abspath(daily.__file__)))
         with open(os.path.join(root, ".github/workflows/daily.yml"), encoding="utf-8") as fp:
             wf_text = fp.read()
         crons = re.findall(r'cron:\s*"([^"]+)"', wf_text)
-        ok &= check("能从 workflow 里读出 cron 列表", len(crons) >= 2, str(crons))
-        missing = [c for c in crons if c not in daily.SCHEDULE_MODES]
-        ok &= check("每条 cron 都在 SCHEDULE_MODES 里（漏了就会把收猫档当整轮跑）",
-                    not missing, str(missing))
+        ok &= check("能从 workflow 里读出 cron 列表", len(crons) >= 1, str(crons))
+        # 档位表只是「想让某条 cron 只收猫」时的登记处：**没登记也照跑**（按兜底整轮），
+        # 所以不再要求「每条 cron 都必须在表里」——那会把「改个时间」也变成改代码。
+        # 反过来必须成立：表里登记的 cron 得真实存在，否则人会以为那条还在跑。
         stale = [c for c in daily.SCHEDULE_MODES if c not in crons]
         ok &= check("SCHEDULE_MODES 里没有 workflow 已删掉的 cron",
                     not stale, str(stale))
+        ok &= check("档位表的值只能是 all / cat（写错了会静默按 all 跑）",
+                    all(v in ("all", "cat") for v in daily.SCHEDULE_MODES.values()),
+                    str(daily.SCHEDULE_MODES))
+        # 本次线上事故的根源就在这：workflow 删掉了 timezone 字段，脚本却还按北京解释 cron，
+        # 「计划时刻」于是整体错 8 小时。**能静态查出来的错，不要留给运行时猜。**
+        tz = re.findall(r"timezone:\s*['\"]?([A-Za-z/_]+)", wf_text)
+        ok &= check("cron 的时区解释与 workflow 一致（不一致 -> 「延迟」恒错 8 小时）",
+                    (not tz and daily.CRON_TIMEZONE == "UTC")
+                    or all(t == daily.CRON_TIMEZONE for t in tz), str(tz))
         ok &= check("workflow 不再自带一份 cron->模式 映射（只留脚本里一处真相）",
                     'case "${TRIGGER_CRON' not in wf_text and 'MODE="cat"' not in wf_text
                     and "--mode" in wf_text and "TRIGGER_CRON:" in wf_text, "")
 
         print("⑨ 延迟自证：GitHub 的 cron 晚多久，要算得出来、说得明白")
-        # 算例就是本次线上事故：计划北京 00:20，实际北京 05:21 才触发。
-        # cron 现在按 workflow 里声明的 Asia/Shanghai 写（"20 0 * * *" = 北京 00:20），
-        # 脚本必须按同一个时区解释——否则延迟会算成 8 小时以外的假数字。
-        rep = daily.cron_report("20 0 * * *", datetime(2026, 10, 8, 21, 21, tzinfo=timezone.utc))
-        ok &= check("算得出计划时刻（北京 00:20）",
-                    rep["planned_utc"] == "10-08 16:20" and rep["planned_local"] == "10-09 00:20",
+        # workflow 里没写 timezone 字段 -> GitHub 按 **UTC** 解释 cron；
+        # 脚本必须按同一个基准算，否则「计划时刻」整体错位 8 小时。
+        rep = daily.cron_report("20 */3 * * *", datetime(2026, 10, 12, 2, 21, tzinfo=timezone.utc))
+        ok &= check("算得出计划时刻（UTC 00:20 / 北京 08:20）",
+                    rep["planned_utc"] == "10-12 00:20" and rep["planned_local"] == "10-12 08:20",
                     json.dumps(rep, ensure_ascii=False))
-        ok &= check("算得出实际时刻（北京 05:21）", rep["actual_local"] == "10-09 05:21",
+        ok &= check("算得出实际时刻（北京 10:21）", rep["actual_local"] == "10-12 10:21",
                     str(rep["actual_local"]))
-        ok &= check("延迟 = 301 分钟", rep["delay_minutes"] == 301, str(rep["delay_minutes"]))
+        ok &= check("延迟 = 121 分钟", rep["delay_minutes"] == 121, str(rep["delay_minutes"]))
         note = daily.late_note(rep)
         ok &= check("延迟说明点明「GitHub 定时器」与两个时刻",
-                    "GitHub" in note and "00:20" in note and "05:21" in note
-                    and "5 小时 1 分" in note, note)
-        ontime = daily.cron_report("20 0 * * *", datetime(2026, 10, 8, 16, 20, tzinfo=timezone.utc))
+                    "GitHub" in note and "08:20" in note and "10:21" in note
+                    and "2 小时 1 分" in note, note)
+        ontime = daily.cron_report("20 */3 * * *",
+                                   datetime(2026, 10, 12, 0, 20, tzinfo=timezone.utc))
         ok &= check("准点时不产生说明（不打扰人）",
                     ontime["delay_minutes"] == 0 and daily.late_note(ontime) == "",
                     str(ontime["delay_minutes"]))
-        ok &= check("cron 按 workflow 声明的时区解释（不是 UTC）",
-                    rep["timezone"] == "Asia/Shanghai" and rep["plan"] == "all", json.dumps(rep))
-        # 时区没对齐的典型画面：GitHub 忽略了 timezone、按 UTC 触发，
-        # 于是「延迟」正好变成一整个 8 小时。功能全对，只有这个数字在骗人，
-        # 所以要专门认出来（真·GitHub 延迟也可能几小时，但正好卡 8 小时的概率极低）。
-        mismatch = daily.cron_report("20 0 * * *", datetime(2026, 10, 9, 0, 20, tzinfo=timezone.utc))
-        ok &= check("延迟正好偏出一整个 8 小时 -> 提示可能是时区没对齐",
+        ok &= check("cron 按 UTC 解释（与 workflow 一致），显示给人看的却是北京时间",
+                    rep["timezone"] == "UTC" and rep["plan"] == "all", json.dumps(rep))
+
+        print("⑨b cron 解析：不能只认逗号列表（`*/3` 认不出才会出现「计划 -」「延迟 None」）")
+        ok &= check("*/n 解析正确（每 3 小时 -> 0,3,…,21 点）",
+                    daily._cron_hm("20 */3 * * *") == ([20], [0, 3, 6, 9, 12, 15, 18, 21]),
+                    str(daily._cron_hm("20 */3 * * *")))
+        ok &= check("范围 + 步长 + 列表混搭",
+                    daily._cron_hm("5,10-20/5 */2 * * *") ==
+                    ([5, 10, 15, 20], [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]), "")
+        ok &= check("* 就是全量", daily._cron_hm("0 * * * *") == ([0], list(range(24))), "")
+        ok &= check("越界 / 语法错 / 带星期字段 -> 明说认不出来，不瞎猜",
+                    daily._cron_hm("70 0 * * *") is None
+                    and daily._cron_hm("0 25 * * *") is None
+                    and daily._cron_hm("*/0 * * * *") is None
+                    and daily._cron_hm("20 0 * * 1") is None, "")
+
+        print("⑨c 时区没对齐要认得出来（延迟为负 / 正好 ±8 小时）")
+        # 每天一次那类 cron 上最容易看：脚本与 GitHub 用了不同时区时，延迟正好卡 480 分钟。
+        # （每 3 小时那种高频 cron 会被周期「取模」，识别不了 —— 所以上面 ⑧ 段的静态
+        #   一致性检查才是主防线，这条只是补一层运行时兜底。）
+        mismatch = daily.cron_report("20 0 * * *",
+                                     datetime(2026, 10, 12, 8, 20, tzinfo=timezone.utc))
+        ok &= check("延迟正好 480 分钟 -> 提示时区没对齐",
                     mismatch["delay_minutes"] == 480
                     and "时区没对齐" in (mismatch.get("warning") or ""),
                     json.dumps(mismatch, ensure_ascii=False))
-        ok &= check("认不出的 cron：报警，且按整轮跑（安全的一边）",
-                    "不在已知列表" in (daily.cron_report("30 3 * * 1").get("warning") or "")
-                    and daily.cron_report("30 3 * * 1").get("plan") is None, "")
+        ok &= check("语法超纲的 cron：报警，且档位仍按兜底整轮跑（不是不跑）",
+                    "超出了脚本的认识范围" in (daily.cron_report("30 3 * * 1").get("warning") or "")
+                    and daily.cron_report("30 3 * * 1").get("plan") == "all", "")
         ok &= check("手动触发（无 cron）不报「延迟」",
                     daily.cron_report("")["delay_minutes"] is None
                     and "手动触发" in daily.cron_report("")["reason"], "")
+
+        print("⑨d 没登记过的 cron：照跑整轮，但只给 ℹ️ 说明、不给 ⚠️ 告警")
+        unlisted = daily.cron_report("20 */4 * * *",
+                                     datetime(2026, 10, 12, 0, 21, tzinfo=timezone.utc))
+        ok &= check("plan=all、plan_source=fallback、延迟照算",
+                    unlisted["plan"] == "all" and unlisted["plan_source"] == "fallback"
+                    and unlisted["delay_minutes"] == 1,
+                    json.dumps(unlisted, ensure_ascii=False))
+        ok &= check("没有 warning（这是默认行为，不是错）",
+                    not unlisted.get("warning"), str(unlisted.get("warning")))
+        ok &= check("有 note 说明它按兜底跑",
+                    "未登记在 SCHEDULE_MODES" in (unlisted.get("note") or ""),
+                    str(unlisted.get("note")))
 
         print("⑩ 延迟说明要进推送正文，且不许打乱账号编号")
         one = [{"name": "癸", "checkin_ok": True, "cat_ok": True,
@@ -357,30 +396,28 @@ def main() -> int:
         TRAVEL["state"], TRAVEL["record_id"] = "traveling", None
 
         SEEN.clear()
-        os.environ["TRIGGER_CRON"] = "20 6,12,18 * * *"
+        os.environ["TRIGGER_CRON"] = "20 */3 * * *"
         body = run_cli(["--mode", "auto"])
         touched = {s["path"].split("?")[0] for s in SEEN}
-        ok &= check("收猫档的 cron -> segment=cat，且完全不碰签到接口",
-                    body["json"].get("segment") == "cat"
-                    and daily.P_CHECKIN_STATUS not in touched
-                    and daily.P_CHECKIN_CLAIM not in touched, str(sorted(touched)))
-
-        SEEN.clear()
-        os.environ["TRIGGER_CRON"] = "20 0 * * *"
-        body = run_cli(["--mode", "auto"])
-        touched = {s["path"].split("?")[0] for s in SEEN}
-        ok &= check("整轮档的 cron -> segment=all，会碰签到接口",
+        ok &= check("workflow 里那条 cron -> segment=all，会碰签到接口",
                     body["json"].get("segment") == "all"
                     and daily.P_CHECKIN_STATUS in touched, str(sorted(touched)))
 
         SEEN.clear()
-        os.environ["TRIGGER_CRON"] = "7 7 * * *"
-        body = run_cli(["--mode", "auto"])
-        wj = body["json"]
-        ok &= check("认不出的 cron：按整轮跑，并把原因写进 warnings + notices",
+        os.environ["TRIGGER_CRON"] = "20 */4 * * *"
+        wj = run_cli(["--mode", "auto"])["json"]
+        ok &= check("没登记过的 cron：照跑整轮，且那句 ℹ️ 说明不会跑进推送正文",
                     wj.get("segment") == "all"
-                    and any("不在已知列表" in w for w in wj.get("warnings", []))
-                    and any("不在已知列表" in n for n in wj.get("notices", [])),
+                    and not any("未登记" in n for n in wj.get("notices", [])),
+                    json.dumps(wj.get("notices"), ensure_ascii=False))
+
+        SEEN.clear()
+        os.environ["TRIGGER_CRON"] = "30 3 * * 1"
+        wj = run_cli(["--mode", "auto"])["json"]
+        ok &= check("语法超纲的 cron：报警进 warnings + notices，档位照样整轮跑",
+                    wj.get("segment") == "all"
+                    and any("超出了脚本的认识范围" in w for w in wj.get("warnings", []))
+                    and any("超出了脚本的认识范围" in n for n in wj.get("notices", [])),
                     json.dumps(wj.get("warnings"), ensure_ascii=False))
 
         os.environ.pop("TRIGGER_CRON", None)

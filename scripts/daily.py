@@ -28,13 +28,17 @@
 猫猫段一律不影响退出码（需求：签到成功就算成功）。
 例外：--mode cat（旧写法 --cat-only）时签到段跳过，此时退出码看猫猫段。
 
-两类定时（workflow 里用不同 cron 触发），跑哪一段由**触发的 cron** 决定：
-  * 每天一次「整轮」：签到 + 猫猫；
-  * 其余每 6 小时「只收猫」：只跑猫猫段。
-    因为 do_cat() 本身是「先领已到家的积分、再该派就派新的一趟」的闭环，
-    收猫轮次领完会立刻再派一趟，积分才转得起来；签到一天一次就够，不必重复。
-  cron -> 档位 的映射表只有一处（下面 SCHEDULE_MODES），workflow 里不再复制一份，
-  test_offline.py 会读 workflow 文件逐条核对，改了 cron 忘了改档位会当场失败。
+定时：**一条 cron，每轮跑全部任务**（签到 + 猫猫），档位不用配。
+  workflow 里就一条 cron，跑什么由 --mode 决定，默认 auto：
+    * auto（默认）：查档位表 SCHEDULE_MODES；**没登记过的 cron 一律按整轮跑**
+      （整轮是「只收猫」的超集，判错只会多跑一段签到，不会少领积分 —— 安全的一边）。
+      所以「加一条新 cron」不需要改代码，最多在日志里多一句 ℹ️ 说明。
+    * 想让某条 cron **只收猫、跳过签到**时，才需要往 SCHEDULE_MODES 里登记一条 "cat"：
+      因为 do_cat() 本身是「先领已到家的积分、再该派就派新的一趟」的闭环，
+      收猫轮领完会立刻再派一趟，积分才转得起来。
+    * 手动触发可以直接指定 --mode all / cat，不必改表。
+  test_offline.py 会读 workflow 逐条核对「表里登记过的 cron 是否真实存在」，
+  防止登记了早就删掉的 cron、让人误以为那条还在跑。
 
 推送的另一条规则：**只推「有变化」的**（默认 onchange，逐账号判定）。
   只报三件真事：签到领到积分、派出了新的一趟、领到旅行积分；以及任何出错。
@@ -119,88 +123,145 @@ BUDGET_PER_EXTRA_ACCOUNT = 150.0
 _started_at = time.monotonic()
 _BUDGET: float = float(os.environ.get("WB_BUDGET_SECONDS") or BUDGET_BASE_SECONDS)
 
-# ================= 定时档位（唯一真相）=================
-# 「触发的 cron」-> 本轮跑哪一段。**必须与 .github/workflows/daily.yml 里的 cron
-# 逐字一致**，scripts/test_offline.py 会直接读那个文件逐条核对：
-# 改了一处忘了另一处，以前是「看起来正常、就是没积分」的静默错，现在当场失败。
+# ================= 定时档位 =================
+# 「触发的 cron」-> 本轮跑哪一段。**这不是必填清单**：表里没有的 cron 一律按
+# 下面的 DEFAULT_MODE（整轮）跑，所以只留一条 cron 时什么都不用配。
+# 只有你想让某条 cron **只收猫**时，才需要在这里登记一条 "cat"。
+# scripts/test_offline.py 会读 workflow 逐条核对「表里登记过的 cron 是否真实存在」，
+# 防止登记了 workflow 已经删掉的 cron，让人误以为那条还在跑。
 SCHEDULE_MODES = {
-    "20 0 * * *": "all",             # 北京 00:20        整轮：签到 + 派猫猫
-    "20 6,12,18 * * *": "cat",       # 北京 06/12/18:20  只收猫：领已到家的积分 + 该派就派
+    "20 */3 * * *": "all",           # 每 3 小时的第 20 分（北京 0/3/6/…/21:20）整轮
 }
-# cron 的时区。**必须与 workflow 里 schedule 的 timezone 一致**：
-# 2026-03-19 起 GitHub 支持在 cron 旁边写 IANA 时区，workflow 用的是 Asia/Shanghai，
-# 所以上面那几条 cron 是**北京时间**，不是 UTC。算「计划几点、晚了多久」也得按这个时区来，
-# 否则会算出一个 8 小时的假延迟（或者负数）。
-CRON_TIMEZONE = "Asia/Shanghai"
-CRON_TZ_OFFSET_HOURS = 8
-CRON_TZ = timezone(timedelta(hours=CRON_TZ_OFFSET_HOURS))
+# **表里没写到的 cron 一律按它跑**（默认 all = 整轮：签到 + 猫猫）。
+# 为什么可以这样兜底：整轮是「只收猫」的超集，判错也只会多跑一段签到，
+# 不会少领积分 —— 安全的一边。所以**改 workflow 的 cron 不需要同步改这里**。
+DEFAULT_MODE = "all"
+# ---------- cron 的时区：**必须与 workflow 里 schedule 的写法一致** ----------
+# 现状：daily.yml 里只有 `- cron: "20 */3 * * *"`，**没有 timezone 字段**，
+# 所以 GitHub 按 **UTC** 解释它（这是 GitHub 一直以来的默认语义，最稳、零依赖）。
+# 若你哪天在 workflow 里给 cron 加了 `timezone: "Asia/Shanghai"`，这里必须同步改成
+# "Asia/Shanghai"，否则「计划时刻」会整体差 8 小时——脚本会把这种偏差当场认出来报警。
+CRON_TIMEZONE = "UTC"
+CRON_TZ = timezone.utc
+# 给人看的时间一律用北京时间（手机上显示的那个），与 cron 用哪个时区无关。
+DISPLAY_TZ = timezone(timedelta(hours=8))
+# 判断「时区没对齐」用的参照量：北京与 UTC 差 8 小时。
+# 脚本与 GitHub 对 cron 的时区解释不一致时，算出的延迟会正好落在这个数的 ±2 分钟内。
+TZ_SPAN_MINUTES = 8 * 60
 LATE_MINUTES = 30                    # 比计划晚这么多分钟，就在结果与推送里说明原因
 
 UNKNOWN_CRON_WARNING = (
-    "触发的 cron「%s」不在已知列表里：本轮按整轮（签到+猫猫）跑——安全的那一边。"
-    "若你刚在 workflow 里改过 cron，请同步 daily.py 的 SCHEDULE_MODES，"
-    "否则收猫那一档会悄悄变成整轮（不会少领积分，但会多跑一段签到、推送也更吵）。")
+    "触发的 cron「%s」语法超出了脚本的认识范围（只认 5 段的「分 时 * * *」，"
+    "分/时可写 *、*/n、a-b、a-b/n 或逗号列表）：算不出「计划时刻」，"
+    "本轮延迟记为「无法计算」。**档位不受影响**，仍按兜底 %s 跑。")
 
-# 「晚了整整 8 小时」= 时区没对齐的特征。
-# 这类错只会污染「延迟几分钟」这一个数字，功能全对，所以它能长期藏在那里；
-# 而真·GitHub 延迟也要好几个小时，两者只能靠「正好卡一整个 8 小时」来区分。
+# 「这条 cron 不在档位表里」**不算错**：只有想让某条 cron 只收猫时才需要登记，
+# 其余的按 DEFAULT_MODE（整轮）跑就是对的。所以它只留一句说明，不进 warnings，
+# 免得每轮都刷一条看不懂的告警（就是它把人唬成「程序坏了」）。
+FALLBACK_CRON_NOTE = (
+    "触发的 cron「%s」未登记在 SCHEDULE_MODES：按兜底 %s（整轮：签到+猫猫）跑。"
+    "若这条 cron 的本意是「只收猫」（跳过签到），请把它加进 daily.py 的 SCHEDULE_MODES。")
+
+# 「延迟为负」或「正好 8 小时的整偏移」= cron 的时区没对齐的特征（详见 cron_report）。
+# 这类错只污染「延迟几分钟」这一个数字，功能全对，所以它能长期藏在那里；
+# 而真·GitHub 延迟也要好几个小时，两者只能靠这两个特征来区分。
 TZ_MISMATCH_WARNING = (
-    "本轮延迟 %s 分钟，正好是一个 ±%d 小时的整偏移：这更像是**时区没对齐**"
-    "（daily.yml 里 schedule 的 timezone 与 daily.py 的 CRON_TIMEZONE=%s 不一致），"
-    "而不是真晚了这么久——GitHub 的高峰延迟是几分钟到几小时不等，"
-    "正好卡着一整个 8 小时的概率极低。请核对这两处是不是同一个时区。")
+    "本轮的「延迟」是 %s 分钟——为负、或正好是一个 ±8 小时的整偏移。"
+    "这不像 GitHub 的定时器延迟，更像**cron 的时区没对齐**："
+    "daily.py 按 CRON_TIMEZONE=%s 解释 cron，GitHub 用的是另一个时区。"
+    "请核对两处并改成同一个：daily.yml 里 schedule 的 cron（有没有 timezone 字段）"
+    "与 daily.py 的 CRON_TIMEZONE。"
+    "（GitHub 的高峰延迟是几分钟到几小时不等，正好卡一整个 8 小时的概率极低。）")
 
 # GitHub 的 schedule 是**尽力而为**：官方文档写明高峰期会延迟（整点最挤），
 # 实测有晚几分钟到好几小时的，甚至整轮被丢弃。所以「几点触发的」不该靠猜，
 # 下面几个函数把它算清楚写进日志、notices 与结果 JSON。
 
 
-def _cron_hm(cron: str) -> Optional[tuple[list[int], list[int]]]:
-    """极简 cron 解析：只认我们在用的 "M H[,H…] * * *" 形态，其余一律返回 None。
+def _cron_field(spec: str, lo: int, hi: int) -> Optional[list[int]]:
+    """解析 cron 的**一个字段**（分或时）：`*` / `a` / `a-b` / `*/n` / `a-b/n`，逗号可混搭。
 
-    刻意不引 cron 库：这里只需要「最近一次计划时间」，而
-    「认不出来就明说认不出来」比「假装支持全套语法」安全得多。
+    为什么要支持 `*/n`：`20 */3 * * *`（每 3 小时）是最常见的写法之一。
+    以前只认「逗号列表」，碰到它就算不出计划时刻 —— 日志与 Actions 摘要里
+    就成了「计划 -」「延迟 None」，看着像程序坏了，其实是解析器太窄。
+    """
+    if not spec:
+        return None
+    out: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            return None
+        step = 1
+        if "/" in part:
+            base, _, raw_step = part.partition("/")
+            if not raw_step.isdigit() or int(raw_step) <= 0:
+                return None
+            step = int(raw_step)
+            part = base or "*"
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            a, _, b = part.partition("-")
+            if not (a.isdigit() and b.isdigit()):
+                return None
+            start, end = int(a), int(b)
+        elif part.isdigit():
+            start = end = int(part)
+        else:
+            return None
+        if not (lo <= start <= end <= hi):
+            return None
+        out.update(range(start, end + 1, step))
+    return sorted(out) or None
+
+
+def _cron_hm(cron: str) -> Optional[tuple[list[int], list[int]]]:
+    """极简 cron 解析：只认 5 段里的 "分 时 * * *" 形态，其余一律返回 None。
+
+    日/月/周三段必须都是 `*`（我们用不到，也刻意不假装支持）；
+    分与时支持 `*`、`*/n`、`a-b`、`a-b/n` 以及逗号列表。
+    认不出来就明说认不出来 —— 这比「假装支持全套语法」安全得多。
     """
     parts = (cron or "").split()
     if len(parts) != 5 or parts[2:] != ["*", "*", "*"]:
         return None
-    try:
-        mins = sorted({int(x) for x in parts[0].split(",")})
-        hrs = sorted({int(x) for x in parts[1].split(",")})
-    except ValueError:
-        return None
+    mins = _cron_field(parts[0], 0, 59)
+    hrs = _cron_field(parts[1], 0, 23)
     if not mins or not hrs:
-        return None
-    if any(not 0 <= m <= 59 for m in mins) or any(not 0 <= h <= 23 for h in hrs):
         return None
     return mins, hrs
 
 
 def cron_slot(cron: str, now: Optional[datetime] = None) -> Optional[datetime]:
-    """这条 cron 最近一次「本该触发」的时刻（带 CRON_TZ 时区）；认不出来返回 None。
+    """这条 cron 最近一次「本该触发」的时刻（按 CRON_TZ 解释）；认不出来返回 None。
 
-    注意时区：cron 里的 `20 0 * * *` 是**北京时间** 00:20（workflow 里写了
-    `timezone: Asia/Shanghai`），不是 UTC 00:20。这里必须先换算到 CRON_TZ 再比，
-    否则「最近一次计划时刻」会差 8 小时，延迟算出来是假的（甚至负数）。
+    时区很关键：cron 按 **CRON_TZ** 解释（现状是 UTC——因为 workflow 里只写
+    `- cron: "..."`、没写 timezone 字段，GitHub 就用 UTC）。
+    这里算出的时刻必须和 GitHub 实际用的基准一致，否则「延迟」是假的（甚至负数）。
     """
     hm = _cron_hm(cron)
     if hm is None:
         return None
     mins, hrs = hm
-    now_local = (now or datetime.now(timezone.utc)).astimezone(CRON_TZ)
+    now_cron = (now or datetime.now(timezone.utc)).astimezone(CRON_TZ)
     for back in (0, 1):                       # 今天找不到就看昨天（跨零点的档）
-        day = (now_local - timedelta(days=back)).date()
+        day = (now_cron - timedelta(days=back)).date()
         due = [datetime(day.year, day.month, day.day, h, m, tzinfo=CRON_TZ)
                for h in hrs for m in mins
-               if datetime(day.year, day.month, day.day, h, m, tzinfo=CRON_TZ) <= now_local]
+               if datetime(day.year, day.month, day.day, h, m, tzinfo=CRON_TZ) <= now_cron]
         if due:
             return max(due)
     return None
 
 
-def _local_hhmm(dt: datetime) -> str:
-    """按 cron 的时区显示时刻——就是收到通知的人手机上那个时间。"""
-    return dt.astimezone(CRON_TZ).strftime("%m-%d %H:%M")
+def _display_hhmm(dt: datetime) -> str:
+    """给人看的时刻：一律换算到 DISPLAY_TZ（北京时间），就是手机上那个时间。
+
+    与 cron 用哪个时区无关 —— 报告里同时给「cron 时区的时刻」和这一列，
+    两列一对就能看出时区有没有对齐。
+    """
+    return dt.astimezone(DISPLAY_TZ).strftime("%m-%d %H:%M")
 
 
 def cron_report(trigger: str, now: Optional[datetime] = None) -> dict:
@@ -211,33 +272,38 @@ def cron_report(trigger: str, now: Optional[datetime] = None) -> dict:
     —— 而根因其实在 GitHub 的定时器。
     """
     now = now or datetime.now(timezone.utc)
+    # 档位：登记过的 cron 用表里的值，其余一律按 DEFAULT_MODE 跑（不报错）。
+    # 「不在表里」只记 plan_source=fallback，由 cron_line 用一句说明带出来。
+    declared = SCHEDULE_MODES.get(trigger or "")
     rep: dict = {
         "timezone": CRON_TIMEZONE,
         "triggered_cron": trigger or "",
-        "plan": SCHEDULE_MODES.get(trigger or ""),
+        "plan": declared or (DEFAULT_MODE if trigger else None),
+        "plan_source": ("table" if declared else ("fallback" if trigger else None)),
         "actual_utc": now.astimezone(timezone.utc).strftime("%m-%d %H:%M"),
-        "actual_local": _local_hhmm(now),
+        "actual_local": _display_hhmm(now),
         "delay_minutes": None,
     }
     if not trigger:
         rep["reason"] = "手动触发（workflow_dispatch）：没有计划时间，不存在延迟"
         return rep
+    if not declared:
+        rep["note"] = FALLBACK_CRON_NOTE % (trigger, DEFAULT_MODE)
 
     slot = cron_slot(trigger, now)
     if slot is None:
         rep["reason"] = "这条 cron 认不出来，算不出计划时间"
-        rep["warning"] = UNKNOWN_CRON_WARNING % trigger
+        rep["warning"] = UNKNOWN_CRON_WARNING % (trigger, DEFAULT_MODE)
         return rep
 
     delay = int((now - slot).total_seconds() // 60)
     rep.update({"planned_utc": slot.astimezone(timezone.utc).strftime("%m-%d %H:%M"),
-                "planned_local": _local_hhmm(slot),
+                "planned_local": _display_hhmm(slot),
                 "delay_minutes": delay})
-    offset = CRON_TZ_OFFSET_HOURS * 60
-    if abs(abs(delay) - offset) <= 2:
-        rep["warning"] = TZ_MISMATCH_WARNING % (delay, CRON_TZ_OFFSET_HOURS, CRON_TIMEZONE)
-    elif rep["plan"] is None:
-        rep["warning"] = UNKNOWN_CRON_WARNING % trigger
+    # 时区没对齐的两个特征：延迟为负（物理上不可能），或正好是一个 ±8 小时的整偏移
+    # （GitHub 的高峰延迟是几分钟到几小时，正好卡一整个 8 小时的概率极低）。
+    if delay < 0 or abs(abs(delay) - TZ_SPAN_MINUTES) <= 2:
+        rep["warning"] = TZ_MISMATCH_WARNING % (delay, CRON_TIMEZONE)
     return rep
 
 
@@ -246,10 +312,14 @@ def cron_line(rep: dict) -> str:
     if not rep.get("triggered_cron"):
         return "本轮为手动触发，无计划时间"
     if rep.get("planned_utc") is None:
-        return "触发 cron='%s'，认不出它的计划时间（详见 notices）" % rep["triggered_cron"]
-    return ("触发 cron='%s' -> 计划 %sZ（北京 %s），实际 %sZ（北京 %s），延迟 %s 分钟"
+        return ("触发 cron='%s'，算不出计划时间（%s），档位仍按兜底 %s 跑"
+                % (rep["triggered_cron"], rep.get("reason") or "cron 认不出来", DEFAULT_MODE))
+    line = ("触发 cron='%s' -> 计划 %sZ（北京 %s），实际 %sZ（北京 %s），延迟 %s 分钟"
             % (rep["triggered_cron"], rep["planned_utc"], rep["planned_local"],
                rep["actual_utc"], rep["actual_local"], rep["delay_minutes"]))
+    if rep.get("plan_source") == "fallback":
+        line += "（未登记在档位表，按兜底 %s 跑）" % DEFAULT_MODE
+    return line
 
 
 def late_note(rep: dict) -> str:
@@ -1775,9 +1845,18 @@ def write_step_summary(body: dict, results: list[dict]) -> None:
     out = ["## Buddy 加油站 · %s" % seg, ""]
     out.append("- 跑的时间：%s（北京）" % (rep.get("actual_local") or "-"))
     if rep.get("triggered_cron"):
-        out.append("- 触发：cron `%s` · 计划 %s（北京） · 实际晚了 %s 分钟"
-                   % (rep["triggered_cron"], rep.get("planned_local") or "-",
-                      rep.get("delay_minutes")))
+        delay = rep.get("delay_minutes")
+        # 宁可打「无法计算」，也不要打出一个裸 None —— 人被「延迟 None 分钟」唬过一次了。
+        when = "计划 %s（北京）" % (rep.get("planned_local") or "未知")
+        if delay == 0:
+            late_txt = "准点"
+        elif isinstance(delay, int):
+            late_txt = "晚 %d 分钟" % delay
+        else:
+            late_txt = "延迟无法计算（cron 认不出来）"
+        out.append("- 触发：cron `%s` · %s · %s" % (rep["triggered_cron"], when, late_txt))
+        if rep.get("plan_source") == "fallback":
+            out.append("  - 这条 cron 未登记在档位表，按兜底 %s（整轮）跑" % DEFAULT_MODE)
     else:
         out.append("- 触发：手动（workflow_dispatch）")
     out.append("- 结果：%d 个账号，%s" % (
@@ -1959,6 +2038,9 @@ def main() -> int:
     cron_warnings = [w for w in (cron_rep.get("warning"), late) if w]
     for w in cron_warnings:
         print("  ⚠️ %s" % w, file=sys.stderr)
+    # 「这条 cron 没登记在档位表」说明一声就好：默认就是整轮，不是错，别当告警推给人
+    if cron_rep.get("note"):
+        print("  ℹ️ %s" % cron_rep["note"], file=sys.stderr)
 
     news = _has_news(results)
     body["has_news"] = news
